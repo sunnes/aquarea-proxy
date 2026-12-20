@@ -1,5 +1,5 @@
 # PlatformIO pre-script: injects secrets.env into the build so no secret lives in tracked files.
-#   DEVICE_PASSWORD -> C macro (string literal), and the OTA upload password
+#   DEVICE_PASSWORD -> C macro (string literal); the OTA upload password is ACCESS_TOKEN if set, else DEVICE_PASSWORD
 #   AQUAREA_HOST    -> OTA upload address
 import os
 Import("env")  # noqa: F821  (provided by PlatformIO/SCons)
@@ -39,5 +39,6 @@ if env.subst("$UPLOAD_PROTOCOL") == "espota":  # noqa: F821
     env.Replace(UPLOAD_PORT=host)  # noqa: F821
     # The unit being updated may still run an older password than the one being built in (after a
     # password change): AQUAREA_OTA_PASSWORD overrides only the upload login, once.
-    upload_password = os.environ.get("AQUAREA_OTA_PASSWORD") or password
+    # ACCESS_TOKEN (the changeable access token) is the OTA password once set, else DEVICE_PASSWORD.
+    upload_password = os.environ.get("AQUAREA_OTA_PASSWORD") or secrets.get("ACCESS_TOKEN", "") or password
     env.Append(UPLOAD_FLAGS=["--auth=" + upload_password])  # noqa: F821

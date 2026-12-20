@@ -6,4 +6,5 @@
 namespace TelnetLog {
 void begin();
 void poll();
+void note(const char *msg);   // one timestamped line for the telnet client (dropped if none)
 }

@@ -22,6 +22,7 @@ struct Frame {
   uint8_t  ch;       // 0 = CP line, 1 = HP line
   uint8_t  len;
   uint8_t  data[MAX_FRAME];
+  bool     synthetic;   // the ESP's own injected request, not seen on the line
 };
 
 struct Stats {

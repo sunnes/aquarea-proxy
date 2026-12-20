@@ -1,7 +1,8 @@
 #pragma once
 // DEVICE_PASSWORD is injected at build time from secrets.env (scripts/pio_secrets.py).
-// It protects OTA upload, the fallback access point and the HTTP API (user name API_USER).
-// HTTP user name for the API and the /wifi page.
+// It is only the initial access token and access point password of a blank device (later changed in
+// settings, see settings.h), and the fallback OTA upload password until the first token is set.
+// HTTP user name for the API and the /setup page.
 constexpr const char *API_USER = "aquarea";
 
 #ifndef DEVICE_PASSWORD

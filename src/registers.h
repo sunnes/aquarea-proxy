@@ -21,7 +21,10 @@ struct Event {
   uint8_t  reg;
   uint8_t  otherReg;      // EV_UNMATCHED: the register that was requested
   uint16_t latencyMs;     // request -> reply (approximate)
+  bool     own;           // the request was injected by this proxy (HTTP/MQTT/resync), not the panel
   bool     mismatch;      // EV_SET: HP answered a different value than written
+  bool     hadOld;        // EV_SET: the register had a known value before
+  uint8_t  oldVal, askedVal;   // EV_SET: the value before, and the value written (newText is what the HP answered)
   char     oldText[32];   // previous value (or what was written for EV_SET mismatch)
   char     newText[32];
 };
@@ -50,5 +53,27 @@ void text(uint8_t reg, char *buf, size_t n);   // current value, decoded (e.g. "
 void mode(char *buf, size_t n);
 bool isHighByte(uint8_t reg);             // 30/32/34: shown together with their low byte
 const Stats &stats();
+
+// Settings and config registers are kept so they survive ESP restarts and power loss: the panel
+// sends them only when they are changed on it, and they can never be read (a value-0 request to
+// them is a write). Two copies: RTC memory (RAM, written on every change, survives a software
+// restart) and the EEPROM sector in flash (written by persist(): the first change at once, later
+// changes at most once per 10 minutes, so a tuning session costs two flash writes). Register 144,
+// the last power/mode command, is kept too (written to flash at once): it is the state the resync
+// restores after a power loss. The ESP sits in the link, so while it is down
+// the panel cannot change the heat pump's settings: restored values are current.
+void restore();                           // call once in setup(), after EEPROM.begin(), before the bus is read
+void persist();                           // call from loop(): writes flash when due, in a bus gap
+bool busGap();                            // true right after a heat pump reply: safe moment for a flash commit
+uint32_t msSinceReply();                  // ms since the last heat pump reply
+bool restored(uint8_t reg);               // value came from the saved copy, not yet seen on the bus
+
+// The saved power/mode command (register 144): the desired state for the resync. It differs from
+// value(144) when the panel re-sent its own command in the first minute after boot (a power cut):
+// that write reaches the heat pump but is not kept. Later panel writes and every command this
+// proxy sends (commandSent, called by Control) replace it.
+bool commandKnown();
+uint8_t command();
+void commandSent(uint8_t v);
 
 }  // namespace Registers

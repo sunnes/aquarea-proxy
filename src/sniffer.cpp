@@ -89,6 +89,7 @@ static void processByte(int ch, uint8_t b) {
 static void pushSynthetic(int ch, const uint8_t *d) {
   Frame f = {};
   f.ts_ms = millis(); f.ch = ch; f.len = Protocol::FRAME_LEN;
+  f.synthetic = true;
   memcpy(f.data, d, Protocol::FRAME_LEN);
   ringPush(f);
 }

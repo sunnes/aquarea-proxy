@@ -1,11 +1,13 @@
+Host unit tests for the pure (Arduino-free) modules, run with the PlatformIO Test Runner:
 
-This directory is intended for PlatformIO Test Runner and project tests.
+    pio test -e native
 
-Unit Testing is a software testing method by which individual units of
-source code, sets of one or more MCU program modules together with associated
-control data, usage procedures, and operating procedures, are tested to
-determine whether they are fit for use. Unit testing finds problems early
-in the development cycle.
+Each test_<name>/ folder tests src/<name>.cpp: auth_rules, changes, command_parse, config_apply,
+config_rules, loop_stat, mqtt_format, mqtt_logic, settings_block, wifi_fsm. The modules they build are
+listed in build_src_filter of [env:native] in platformio.ini.
+
+The CLI's `token` command has its own test, scripts/test_token.sh (a local stub
+server; it never contacts the real proxy).
 
 More information about PlatformIO Unit Testing:
 - https://docs.platformio.org/en/latest/advanced/unit-testing/index.html

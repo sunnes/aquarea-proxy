@@ -4,6 +4,9 @@
 #include "sniffer.h"
 #include "protocol.h"
 #include "registers.h"
+#include "control.h"
+#include "changes.h"
+#include "command_parse.h"
 
 namespace TelnetLog {
 
@@ -117,7 +120,28 @@ static void heartbeat() {
   out(buf, n);
 }
 
+void note(const char *msg) {
+  if (!(client && client.connected())) return;
+  uint32_t t = millis();
+  char buf[200];
+  int n = snprintf(buf, sizeof(buf), "[%lu.%03lu] %s\r\n", (unsigned long)(t / 1000), (unsigned long)(t % 1000), msg);
+  out(buf, clampLen(n, sizeof(buf)));
+}
+
 static void onEvent(const Registers::Event &e) {
+  if (e.kind == Registers::EV_SET && !e.own &&      // the panel wrote something (own writes are logged by their sender)
+      CommandParse::panelChangeWorthLogging(e.hadOld, e.oldVal, Registers::value(e.reg), e.mismatch)) {
+    if (e.reg == Control::REG_POWER) {         // 144: one entry per field (power, mode, quiet, heater)
+      CommandParse::Base base = e.hadOld ? CommandParse::baseFrom144(true, e.oldVal)
+                                         : CommandParse::baseFromStatus(Registers::known(Control::REG_STATUS),
+                                                                        Registers::value(Control::REG_STATUS));
+      CommandParse::logFieldChanges("panel", base, e.askedVal, Registers::value(e.reg), Changes::OK, millis());
+    } else {
+      char key[20];
+      Control::keyForReg(e.reg, key, sizeof(key));
+      Changes::add("panel", key, e.oldText, e.newText, e.mismatch ? Changes::FAILED : Changes::OK, millis());
+    }
+  }
   if (!(client && client.connected())) return;
   char line[200];
   int n = 0;

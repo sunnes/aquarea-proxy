@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "errors.h"
 
 namespace Protocol {
 
@@ -64,21 +65,21 @@ int describe(uint8_t reg, uint8_t val, char *buf, size_t n) {
       return snprintf(buf, n, "%s", val == 64 ? "defrosting" : (val == 0 ? "no" : "?"));
     case 20: case 24:
       if (val == 0) return snprintf(buf, n, "none");
-      if (val == 38) return snprintf(buf, n, "H72 tank sensor");
-      if (val == 156) return snprintf(buf, n, "H76 remote comm");
-      return snprintf(buf, n, "code %u", val);
+      if (const char *code = Errors::rawToCode(val)) return snprintf(buf, n, "%s", code);
+      return snprintf(buf, n, "unknown code (raw %u)", val);
     case 23:
       return snprintf(buf, n, "%u Hz", val);
-    case 27:   // status flags: bit 0 on, 2 heat, 4 cool, 16 tank (bit 5 unknown)
+    case 27:   // status flags: bit 0 on, 2 heat, 4 cool, 16 tank, 64 quiet (bit 5 unknown)
       return snprintf(buf, n, "%s%s%s%s%s (raw %u)", (val & 1) ? "ON" : "OFF",
                       (val & 2) ? " heat" : "", (val & 4) ? " cool" : "",
                       (val & 16) ? " tank" : "", (val & 64) ? " quiet" : "", val);
     case 35:
       return snprintf(buf, n, "level %u", val >> 4);
-    case 144:  // power/mode command: bit 0 power, 2 heat, 4 cool, 16 tank, 32 auto (inferred)
-      return snprintf(buf, n, "%s%s%s%s%s (raw %u)", (val & 1) ? "ON" : "OFF",
+    case 144:  // power/mode command: bit 0 power, 2 heat, 4 cool, 16 tank, 32 auto (inferred), 64 quiet, 128 heater
+      return snprintf(buf, n, "%s%s%s%s%s%s%s (raw %u)", (val & 1) ? "ON" : "OFF",
                       (val & 2) ? " heat" : "", (val & 4) ? " cool" : "",
-                      (val & 32) ? " auto" : "", (val & 16) ? " tank" : "", val);
+                      (val & 32) ? " auto" : "", (val & 16) ? " tank" : "", (val & 64) ? " quiet" : "",
+                      (val & 128) ? " heater" : "", val);
     default:
       return snprintf(buf, n, "%u", val);
   }

@@ -11,8 +11,11 @@ secret() {   # secret KEY -> value from secrets.env (nothing if missing); the fi
   sed -n "s/^$1=//p" "$SECRETS_FILE" | head -1 | tr -d "\"'"
 }
 HOST="${AQUAREA_HOST:-$(secret AQUAREA_HOST)}"
-API_USER="${AQUAREA_USER:-aquarea}"
-API_PASS="${AQUAREA_PASS:-$(secret DEVICE_PASSWORD)}"
+# The access token: AQUAREA_TOKEN (alias AQUAREA_PASS) wins, else ACCESS_TOKEN, else DEVICE_PASSWORD
+# (the token a device has until the first 'token' change).
+TOKEN="${AQUAREA_TOKEN:-${AQUAREA_PASS:-$(secret ACCESS_TOKEN)}}"
+[ -n "$TOKEN" ] || TOKEN="$(secret DEVICE_PASSWORD)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 YES=0                                      # -y : do not ask before changing anything
 DRY=0                                      # -n : only print the curl commands
 
@@ -24,23 +27,36 @@ Aquarea proxy tester  (host: ${HOST:-not set})
   state                 power, control status and all decoded registers; the last column
                         shows the key to use with 'set' for changeable settings
   metrics [text]        the Prometheus metrics (optionally only lines containing <text>)
-  read <reg>            read one register from the heat pump (harmless)
+  read <reg>            read one status register (< 128) from the heat pump; registers from 128
+                        up are refused, because there a request with value 0 writes 0
   on | off              heating on / off          (changes the heat pump!)
   mode <name>           operating mode, keeps on/off. Names: heat cool auto tank
                         heat+tank cool+tank auto+tank   ('auto' is inferred, see notes)
-  settings [-r]         settable temperatures: value, limits, age; -r reads them from the
-                        heat pump first (slow, ~1-4 s each) instead of showing the last seen
+  quiet on|off          quiet mode (outdoor fan slower), keeps on/off and mode  (changes the heat pump!)
+  heater on|off         heater switch: allow the 3 kW backup heater in heating  (changes the heat pump!)
+  sync [on|off]         resync to the last command after a power loss: show, or enable/disable
+  settings              settable temperatures as last seen on the bus: value, limits, age
   set <key> <value>     change a setting (see 'state'/'settings' for keys), e.g. set tank_set 50 (changes the heat pump!)
+  errors [code]         current/last error and the service manual error table; with a code
+                        (e.g. errors H62) its detection rule and what to check
   reset-error           clear the error           (changes the heat pump!)
   test                  read-only checks, safe to run any time
   test-power            guided cycle: ON -> verify -> OFF -> verify (asks first)
   test-mode [name]      guided: switch to <name> (default: heat<->tank), verify, switch back
   test-modes            guided: walk through ALL modes and restore the start mode (unit must be OFF)
+  config                show the device settings (no secrets): Wi-Fi network, channel, MQTT
+  wifi [-o] <ssid>      join another Wi-Fi network (asks for the password; -o: open network, no password)
+  ap-password           change the password of the setup access point (asks twice)
+  mqtt <ip|off> [port] [user]
+                        MQTT broker; asks for the password (empty = unchanged); 'off' switches MQTT off
+  token [new]           change the access token (random if not given), check it, save it to secrets.env
+                        and monitoring/aquarea_password; the old one stops working at once;
+                        aquarea-control then asks for the new token
   help
 
-Options:  -y  skip confirmations     -n  dry run (print the curl commands only)
-Config:   AQUAREA_HOST  AQUAREA_PASS  (env, or AQUAREA_HOST / DEVICE_PASSWORD in secrets.env)
-          AQUAREA_USER (default aquarea)
+Options:  -y  skip confirmations     -n  dry run (print the curl commands only, secrets masked)
+Config:   AQUAREA_HOST  AQUAREA_TOKEN  (env, or AQUAREA_HOST / ACCESS_TOKEN in secrets.env;
+          DEVICE_PASSWORD is used while no ACCESS_TOKEN is set; AQUAREA_PASS is an alias of AQUAREA_TOKEN)
 
 Examples:
   scripts/aquarea.sh test
@@ -54,17 +70,45 @@ USAGE
 
 have_jq() { command -v jq >/dev/null 2>&1; }
 
-# api METHOD PATH  -> prints the body, sets API_CODE and API_BODY, returns 0 on HTTP 2xx
+# api METHOD PATH [curl args...] -> prints the body, sets API_CODE and API_BODY, returns 0 on HTTP 2xx
+# Every POST carries the X-Aquarea header (the proxy refuses control and config writes without it, a
+# guard against cross-site forms). Control writes get by=cli; /api/config/* takes form fields as extra
+# "name=value" args (never in the URL).
 API_CODE=""; API_BODY=""
-api() {
-  local method="$1" path="$2" url="http://$HOST$2"
+# Secrets never go on the curl command line (visible in ps): the Authorization header and the form
+# fields are passed in a curl config on stdin (curl -K -).
+cq() {   # quote a value for curl's config syntax
+  local v="${1//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//$'\n'/\\n}"; v="${v//$'\r'/\\r}"
+  printf '"%s"' "$v"
+}
+mask_fields() {   # print "name=value" fields, hiding the value of any *password / *token field
+  local a
+  for a in "$@"; do
+    case "$a" in
+      *password*=*|*token*=*) printf " --data-urlencode '%s=***'" "${a%%=*}" ;;
+      *) printf " --data-urlencode '%s'" "$a" ;;
+    esac
+  done
+}
+api() {   # api METHOD PATH [name=value ...]  (the fields are sent as an urlencoded form body)
+  local method="$1" path="$2"; shift 2
+  local cfg xh=""
+  cfg="header = $(cq "Authorization: Bearer $TOKEN")"
+  if [ "$method" = POST ]; then cfg+=$'\n'"header = \"X-Aquarea: 1\""; xh=" -H 'X-Aquarea: 1'"; fi
+  case "$path" in
+    /api/config/*) ;;
+    /api/*) if [ "$method" = POST ]; then case "$path" in *\?*) path="$path&by=cli" ;; *) path="$path?by=cli" ;; esac; fi ;;
+  esac
+  local f
+  for f in "$@"; do cfg+=$'\n'"data-urlencode = $(cq "$f")"; done
+  local url="http://$HOST$path"
   if [ "$DRY" = 1 ]; then
-    echo "curl -sS --max-time 10 -u $API_USER:*** -X $method '$url'"
+    echo "curl -sS --max-time 10 -H 'Authorization: Bearer ***'$xh$(mask_fields "$@") -X $method '$url'"
     API_CODE=200; API_BODY='{}'
     return 0
   fi
   local resp
-  if ! resp=$(curl -sS --max-time "${API_TIMEOUT:-10}" -u "$API_USER:$API_PASS" -X "$method" -w $'\n%{http_code}' "$url" 2>&1); then
+  if ! resp=$(curl -sS --max-time "${API_TIMEOUT:-10}" -K - -X "$method" -w $'\n%{http_code}' "$url" 2>&1 <<<"$cfg"); then
     echo "request failed: $resp" >&2
     API_CODE=000; API_BODY=""
     return 1
@@ -73,7 +117,7 @@ api() {
   API_BODY="${resp%$'\n'*}"
   case "$API_CODE" in
     2??) return 0 ;;
-    401) echo "HTTP 401: wrong user/password (AQUAREA_USER / AQUAREA_PASS)" >&2; return 1 ;;
+    401) echo "HTTP 401: wrong access token (AQUAREA_TOKEN, ACCESS_TOKEN or DEVICE_PASSWORD in secrets.env)" >&2; return 1 ;;
     *)   return 1 ;;
   esac
 }
@@ -99,11 +143,11 @@ cmd_state() {
   api GET /api/state || { echo "$API_BODY"; return 1; }
   [ "$DRY" = 1 ] && return 0
   if have_jq; then
-    jq -r '"uptime \(.uptime_s)s  power \(.power // "?")  forwarding \(.forwarding)  control \(.control.state)",
+    jq -r '"uptime \(.uptime_s)s  power \(.power // "?")  quiet \(if .quiet == null then "?" else .quiet end)  heater \(if .heater == null then "?" else .heater end)  forwarding \(.forwarding)  control \(.control.state)",
            "txn \(.stats.txn)  sets \(.stats.sets)  nak \(.stats.naks)  noreply \(.stats.noreply)  unmatched \(.stats.unmatched)"' <<<"$API_BODY"
     echo
     jq -r '.registers | to_entries | sort_by(.key|tonumber)[] |
-           "#\(.key)\t\(.value.name)\t\(.value.text)\t(raw \(.value.raw), \(.value.age_s)s ago)\t\(if .value.set_key then "set key: \(.value.set_key)" else "" end)"' <<<"$API_BODY" | column -t -s $'\t'
+           "#\(.key)\t\(.value.name)\t\(.value.text)\t(raw \(.value.raw), \(if .value.restored then "restored at boot" else "\(.value.age_s)s ago" end))\t\(if .value.set_key then "set key: \(.value.set_key)" else "" end)"' <<<"$API_BODY" | column -t -s $'\t'
   else
     echo "$API_BODY"
   fi
@@ -111,8 +155,8 @@ cmd_state() {
 
 cmd_metrics() {
   local url="http://$HOST/metrics" out
-  if [ "$DRY" = 1 ]; then echo "curl -sS --max-time 10 -u $API_USER:*** '$url'"; return 0; fi
-  if ! out=$(curl -sS --max-time 10 -u "$API_USER:$API_PASS" -f "$url" 2>&1); then
+  if [ "$DRY" = 1 ]; then echo "curl -sS --max-time 10 -H \"Authorization: Bearer ***\" '$url'"; return 0; fi
+  if ! out=$(curl -sS --max-time 10 -K - -f "$url" 2>&1 <<<"header = $(cq "Authorization: Bearer $TOKEN")"); then
     echo "request failed: $out" >&2; return 1
   fi
   if [ -n "${1:-}" ]; then grep -- "$1" <<<"$out" | grep -v '^#' || true; else echo "$out"; fi
@@ -237,13 +281,32 @@ cmd_status() {
   if ! have_jq; then echo "$API_BODY"; return 0; fi
   jq -r '
     def r(k): (.registers[k].text // "?");
+    def e(x): if x == null then "?" elif x.code == null then x.title else "\(x.code) \(x.title)" end;
     "power:       \((.power // "?") | ascii_upcase)   mode: \(.mode // "?")   (status flags raw \(.flags // "?"))   forwarding: \(.forwarding)",
     "temperature: outdoor \(r("18"))  |  flow \(r("19"))  |  return \(r("21"))  |  tank \(r("22"))",
     "heat pump:   compressor \(r("23"))  |  pump \(r("35"))  |  defrost \(r("17"))",
     "power draw:  heating \(r("29"))  |  tank \(r("33"))  |  cooling \(r("31"))",
-    "errors:      current \(r("20"))  |  last \(r("24"))",
+    "errors:      current \(e(.error.current))  |  last \(e(.error.last))",
     "bus:         \(.stats.txn) transactions, \(.stats.noreply) unanswered, \(.stats.naks) NAK, uptime \(.uptime_s)s"
   ' <<<"$API_BODY"
+}
+
+cmd_errors() {   # errors [code]: the error code table, or one code with what to check
+  local path=/api/errors
+  if [ -n "${1:-}" ]; then
+    [[ "$1" =~ ^[HhFf][0-9][0-9]$ ]] || { echo "usage: errors [code], e.g. errors H76" >&2; return 2; }
+    path="/api/errors?code=$1"
+  fi
+  api GET "$path" || { pretty "$API_BODY"; return 1; }
+  [ "$DRY" = 1 ] && return 0
+  if ! have_jq; then echo "$API_BODY"; return 0; fi
+  if [ -n "${1:-}" ]; then
+    jq -r '"\(.code)  \(.title)", "judgement: \(if .judgement == "" then "-" else .judgement end)", "check:", (.check[] | "  - \(.)")' <<<"$API_BODY"
+  else
+    jq -r 'def e(x): if x == null then "?" elif x.code == null then x.title else "\(x.code) \(x.title)" end;
+           "current: \(e(.current))", "last:    \(e(.last))", ""' <<<"$API_BODY"
+    jq -r '.table[] | "\(.code)\t\(.title)\t\(if .judgement == "" then "-" else .judgement end)"' <<<"$API_BODY" | column -t -s $'\t'
+  fi
 }
 
 cmd_mode() {
@@ -255,7 +318,7 @@ cmd_mode() {
 
 cmd_settings() {
   local path=/api/settings
-  if [ "${1:-}" = "-r" ]; then path="/api/settings?refresh=1"; API_TIMEOUT=60; fi
+  if [ "${1:-}" = "-r" ]; then echo "settings -r was removed: reading a setting writes 0 to it" >&2; return 2; fi
   api GET "$path" || { echo "$API_BODY"; return 1; }
   [ "$DRY" = 1 ] && return 0
   if have_jq; then
@@ -317,6 +380,130 @@ cmd_test_modes() {
   [ "$FAIL_N" -eq 0 ]
 }
 
+# Prompts. In a dry run nothing is asked and the values are placeholders.
+ask_secret() {   # ask_secret "<prompt>" VARNAME
+  if [ "$DRY" = 1 ]; then printf -v "$2" '%s' "***"; return 0; fi
+  local v; read -r -s -p "$1: " v; echo
+  printf -v "$2" '%s' "$v"
+}
+
+cmd_config() {
+  api GET /api/config || { pretty "$API_BODY"; return 1; }
+  [ "$DRY" = 1 ] && return 0
+  pretty "$API_BODY"
+}
+
+cmd_config_post() {   # cmd_config_post "<question>" ENDPOINT field=value...
+  local q="$1" ep="$2"; shift 2
+  confirm "$q" || { echo "cancelled"; return 1; }
+  api POST "/api/config/$ep" "$@"; local rc=$?
+  pretty "$API_BODY"
+  [ $rc -ne 0 ] && echo "FAILED (HTTP $API_CODE)" >&2
+  return $rc
+}
+
+cmd_wifi() {   # wifi [-o] <ssid>
+  local open=0
+  [ "${1:-}" = "-o" ] && { open=1; shift; }
+  local ssid="${1:-}" pw=""
+  [ -n "$ssid" ] || { echo "usage: wifi [-o] <ssid>   (-o: open network, no password)" >&2; return 2; }
+  if [ "$open" = 0 ]; then ask_secret "Wi-Fi password for '$ssid' (empty = keep the saved one, only if the name is unchanged)" pw; fi
+  local f=("ssid=$ssid" "password=$pw")
+  [ "$open" = 1 ] && f+=("open=1")
+  cmd_config_post "Join '$ssid'? The proxy is offline for up to a minute; if the network or password is wrong it opens the ESP8266_AP access point after 1 minute." wifi "${f[@]}"
+}
+
+cmd_ap_password() {
+  local p1 p2
+  ask_secret "New access point password (8-63 characters)" p1
+  ask_secret "Again" p2
+  [ "$p1" = "$p2" ] || { echo "the two entries differ, nothing sent" >&2; return 1; }
+  cmd_config_post "Change the access point password (applies the next time the access point opens)?" ap_password "password=$p1"
+}
+
+cmd_mqtt() {   # mqtt <ip|off> [port] [user]
+  local host="${1:-}" port="${2:-}" user="${3:-}" pw=""
+  [ -n "$host" ] || { echo "usage: mqtt <ip|off> [port] [user]" >&2; return 2; }
+  if [ "$host" = off ]; then
+    cmd_config_post "Switch MQTT off?" mqtt "host="
+    return
+  fi
+  ask_secret "MQTT password (empty = unchanged)" pw
+  local f=("host=$host" "port=$port" "user=$user" "password=$pw")
+  cmd_config_post "Use the MQTT broker $host? (MQTT reconnects at once)" mqtt "${f[@]}"
+}
+
+paste_hint() { echo "aquarea-control will ask for the new token: enter it on the Connect to the proxy card."; }
+
+cmd_token() {   # token [new]
+  local new="${1:-}"
+  if [ -z "$new" ]; then
+    command -v openssl >/dev/null 2>&1 || { echo "openssl not found: give the new token as an argument" >&2; return 2; }
+    new=$(openssl rand -base64 32 | tr -d '/+=' | cut -c1-32)
+  else
+    echo "Note: a token given on the command line stays in your shell history; 'token' without an argument makes a random one." >&2
+    # Same rules as the device (16-64 printable ASCII, no spaces), and no quote characters: secret() strips them.
+    [[ "$new" =~ ^[\!-\~]{16,64}$ ]] && [[ "$new" != *[\"\'\`]* ]] || { echo "the token must be 16-64 printable ASCII characters, no spaces and no quote characters" >&2; return 2; }
+  fi
+  confirm "Change the access token? The old one stops working at once; the CLI, Prometheus and aquarea-control must get the new one." || { echo "cancelled"; return 1; }
+  local hint="New token (keep it): $new
+The old token no longer works once the proxy applied the new one. If the proxy
+applied the new token, set it again with the NEW token: AQUAREA_TOKEN=<new token> $0 token <another token>
+If it did not (the old token still works as the current one): AQUAREA_TOKEN=<old token> $0 token <new token>"
+  if ! api POST /api/config/token "token=$new"; then
+    pretty "$API_BODY"
+    case "$API_CODE" in
+      4??) echo "REFUSED (HTTP $API_CODE), the token was not changed, nothing saved locally" >&2; return 1 ;;
+      *)   echo "FAILED (HTTP $API_CODE): the proxy may have applied the token anyway." >&2; echo "$hint" >&2; return 1 ;;
+    esac
+  fi
+  pretty "$API_BODY"
+  if [ "$DRY" = 1 ]; then
+    echo "(dry run) next: check GET /api/state with the new token; write ACCESS_TOKEN=*** to secrets.env (copy: secrets.env.bak) and monitoring/aquarea_password."
+    paste_hint
+    return 0
+  fi
+  # The device applies a new token right after answering; give it a moment, then prove it works.
+  local i ok=1
+  for i in 1 2 3 4 5; do
+    sleep 1
+    if TOKEN="$new" api GET /api/state >/dev/null 2>&1; then ok=0; break; fi
+  done
+  if [ $ok -ne 0 ]; then
+    echo "The new token did not work on GET /api/state. Files NOT changed." >&2
+    echo "$hint" >&2
+    return 1
+  fi
+  local tmp ppath="$REPO_DIR/monitoring/aquarea_password"
+  if ! {
+    tmp=$(mktemp "$SECRETS_FILE.XXXXXX") && chmod 600 "$tmp" &&
+    if [ -f "$SECRETS_FILE" ]; then
+      cp -p "$SECRETS_FILE" "$SECRETS_FILE.bak" &&
+      if grep -q '^ACCESS_TOKEN=' "$SECRETS_FILE"; then
+        T="$new" awk '/^ACCESS_TOKEN=/ { print "ACCESS_TOKEN=" ENVIRON["T"]; next } 1' "$SECRETS_FILE" > "$tmp"
+      else
+        { cat "$SECRETS_FILE"; echo "ACCESS_TOKEN=$new"; } > "$tmp"
+      fi
+    else
+      echo "ACCESS_TOKEN=$new" > "$tmp"
+    fi &&
+    mv "$tmp" "$SECRETS_FILE" &&
+    mkdir -p "$REPO_DIR/monitoring" &&
+    # Not secret from the point of view of the Prometheus container (user nobody) that mounts it: 0644.
+    # The file is gitignored and local.
+    printf '%s' "$new" > "$ppath" && chmod 644 "$ppath"
+  }; then
+    [ -n "${tmp:-}" ] && rm -f "$tmp"
+    echo "Token changed on the proxy, but writing the local files failed." >&2
+    echo "$hint" >&2
+    return 1
+  fi
+  echo "Token changed and checked. Written: secrets.env (previous copy: secrets.env.bak) and monitoring/aquarea_password."
+  echo "The old token no longer works."
+  echo "Prometheus: restart or reload it so it reads monitoring/aquarea_password again."
+  paste_hint
+}
+
 while getopts "yn" opt; do
   case "$opt" in y) YES=1 ;; n) DRY=1 ;; *) usage; exit 2 ;; esac
 done
@@ -324,8 +511,8 @@ shift $((OPTIND - 1))
 
 case "${1:-help}" in
   help|-h|--help) ;;
-  *) if [ -z "$HOST" ] || { [ -z "$API_PASS" ] && [ "$DRY" != 1 ]; }; then
-       echo "AQUAREA_HOST / password not set: create secrets.env (see secrets.env.example) or export AQUAREA_HOST and AQUAREA_PASS" >&2
+  *) if [ -z "$HOST" ] || { [ -z "$TOKEN" ] && [ "$DRY" != 1 ]; }; then
+       echo "AQUAREA_HOST / access token not set: create secrets.env (see secrets.env.example) or export AQUAREA_HOST and AQUAREA_TOKEN" >&2
        exit 2
      fi ;;
 esac
@@ -338,9 +525,34 @@ case "${1:-help}" in
   on)           cmd_change "Turn heating ON?" POST "/api/power?on=1" ;;
   off)          cmd_change "Turn heating OFF?" POST "/api/power?on=0" ;;
   mode)         shift; cmd_mode "${1:-}" ;;
+  quiet)        shift
+                case "${1:-}" in
+                  on)  cmd_change "Turn quiet mode ON?" POST "/api/quiet?on=1" ;;
+                  off) cmd_change "Turn quiet mode OFF?" POST "/api/quiet?on=0" ;;
+                  *)   echo "usage: quiet on|off" >&2; exit 2 ;;
+                esac ;;
+  heater)       shift
+                case "${1:-}" in
+                  on)  cmd_change "Allow the backup heater (heater switch ON)?" POST "/api/heater?on=1" ;;
+                  off) cmd_change "Disallow the backup heater (heater switch OFF)?" POST "/api/heater?on=0" ;;
+                  *)   echo "usage: heater on|off" >&2; exit 2 ;;
+                esac ;;
+  sync)         shift
+                case "${1:-}" in
+                  "")  api GET "/api/sync"; pretty "$API_BODY" ;;
+                  on)  cmd_change "Enable the resync (re-send the last command when the heat pump differs)?" POST "/api/sync?on=1" ;;
+                  off) cmd_change "Disable the resync?" POST "/api/sync?on=0" ;;
+                  *)   echo "usage: sync [on|off]" >&2; exit 2 ;;
+                esac ;;
   settings)     shift; cmd_settings "${1:-}" ;;
   set)          shift; cmd_set "${1:-}" "${2:-}" ;;
+  errors)       shift; cmd_errors "${1:-}" ;;
   reset-error)  cmd_change "Reset the heat pump error?" POST "/api/reset_error" ;;
+  config)       cmd_config ;;
+  wifi)         shift; cmd_wifi "$@" ;;
+  ap-password)  cmd_ap_password ;;
+  mqtt)         shift; cmd_mqtt "${1:-}" "${2:-}" "${3:-}" ;;
+  token)        shift; cmd_token "${1:-}" ;;
   test)         cmd_test ;;
   test-power)   cmd_test_power ;;
   test-mode)    shift; cmd_test_mode "${1:-}" ;;

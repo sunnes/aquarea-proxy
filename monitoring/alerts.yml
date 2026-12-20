@@ -16,10 +16,11 @@ groups:
           summary: "The proxy is up but no fresh values came from the heat pump for over a minute."
 
       - alert: AquareaHeatPumpError
-        expr: aquarea_error_code{kind="current"} != 0
+        # joined with aquarea_error_info for the decoded code and title (service manual 16.4)
+        expr: (aquarea_error_code{kind="current"} != 0) * on(job, instance, kind) group_left(code, title) aquarea_error_info{kind="current"}
         for: 1m
         annotations:
-          summary: "The heat pump reports error code {{ $value }} (156 = H76 remote communication, 38 = H72)."
+          summary: "The heat pump reports error {{ $labels.code }}: {{ $labels.title }} (raw {{ $value }}). Details: GET /api/errors?code={{ $labels.code }}"
 
       - alert: AquareaBusProblems
         expr: increase(aquarea_bus_naks_total[15m]) + increase(aquarea_bus_noreply_total[15m]) + increase(aquarea_bus_unmatched_total[15m]) > 5
@@ -36,3 +37,24 @@ groups:
         for: 10m
         annotations:
           summary: "Free heap is low ({{ $value }} bytes): possible memory leak."
+
+      - alert: AquareaLoopSlow
+        # Sniffer::poll() must run often or the heat pump raises H76; the metric leaves out the time
+        # Control waits while it services the bus itself.
+        expr: aquarea_loop_max_ms > 100
+        for: 5m
+        annotations:
+          summary: "The proxy main loop stalled for up to {{ $value }} ms: the panel link (H76) is at risk."
+
+      - alert: AquareaMqttDown
+        # The metric is exported only while a broker is configured, so this stays quiet with MQTT off.
+        expr: aquarea_mqtt_connected == 0
+        for: 10m
+        annotations:
+          summary: "The proxy has not been connected to the MQTT broker for 10 minutes: Home Assistant shows it unavailable."
+
+      - alert: AquareaWifiFlapping
+        # The setup access point cannot be alerted on: it is open only while the proxy is not reachable.
+        expr: increase(aquarea_wifi_reconnects_total[1h]) > 5
+        annotations:
+          summary: "The proxy reconnected to Wi-Fi more than 5 times in an hour: weak signal or an unstable router."

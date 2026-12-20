@@ -176,7 +176,7 @@ Source layout:
 | `src/telnet_log.*` | telnet log on port 23 |
 | `src/main.cpp` | main loop |
 | `scripts/` | `aquarea.sh` CLI, `pio_secrets.py` build-time secret injection, `test_token.sh` (test of `token`, local stub only), `powercut-capture.sh` (records the bus and state across a power cut) |
-| `monitoring/` | Prometheus config, alert rules, Grafana dashboard |
+| `monitoring/` | Prometheus config, alert rules, Grafana dashboards (Prometheus, and a PostgreSQL variation) |
 | `test/` | host unit tests for the pure logic (`pio test -e native`) |
 | `docs/` | [device settings and token](docs/device-settings.md), [Wi-Fi recovery](docs/wifi-recovery.md), [MQTT and Home Assistant](docs/mqtt-home-assistant.md) |
 
